@@ -1,7 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Bot, User, Loader2, FileText } from 'lucide-react';
+import { Send, Bot, User, Loader2, FileText, ShieldAlert } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import RequirementsPanel from './RequirementsPanel';
+
+const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000';
+const DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true';
 
 const ChatInterface = () => {
     const [messages, setMessages] = useState([
@@ -16,8 +19,17 @@ const ChatInterface = () => {
     const [isLoading, setIsLoading] = useState(false);
     const [sessionId, setSessionId] = useState(null);
     const [showRequirementsPanel, setShowRequirementsPanel] = useState(false);
+    const [health, setHealth] = useState({ status: 'unknown', latency: null });
+    const [errorBanner, setErrorBanner] = useState('');
+    const [kpi, setKpi] = useState(null);
     const messagesEndRef = useRef(null);
     const fileInputRef = useRef(null);
+    const suggestedPrompts = [
+        'Собери требования для автоматизации проверки кредитных заявок',
+        'Проанализируй, как сократить SLA обработки заявок до 2 дней',
+        'Какие KPI задать для процесса дистанционной идентификации?',
+        'Нужен список интеграций для запуска нового мобильного продукта'
+    ];
 
     const scrollToBottom = () => {
         messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -26,6 +38,44 @@ const ChatInterface = () => {
     useEffect(() => {
         scrollToBottom();
     }, [messages]);
+
+    useEffect(() => {
+        const fetchHealth = async () => {
+            try {
+                const [healthResp, metricsResp] = await Promise.all([
+                    fetch(`${BACKEND_URL}/health`),
+                    fetch(`${BACKEND_URL}/metrics`)
+                ]);
+                if (!healthResp.ok) throw new Error('health-check failed');
+                const data = await healthResp.json();
+                const metricsData = metricsResp.ok ? await metricsResp.json() : null;
+                setHealth({
+                    status: data.status || 'healthy',
+                    latency: data.avg_chat_latency_ms || null
+                });
+                if (metricsData) setKpi(metricsData);
+                setErrorBanner('');
+            } catch (err) {
+                setHealth({ status: 'degraded', latency: null });
+                setErrorBanner('Нет связи с backend. Проверьте, что сервер запущен.');
+            }
+        };
+        if (DEMO_MODE) {
+            setHealth({ status: 'healthy', latency: 120 });
+            setKpi({
+                chat_calls: 12,
+                requirements_p50_ms: 3500,
+                artifact_p50_ms: 1200,
+                csat_avg: 4.7,
+                csat_count: 8,
+                demo_mode: true
+            });
+            return;
+        }
+        fetchHealth();
+        const interval = setInterval(fetchHealth, 20000);
+        return () => clearInterval(interval);
+    }, []);
 
     const handleFileChange = (e) => {
         if (e.target.files && e.target.files[0]) {
@@ -48,6 +98,7 @@ const ChatInterface = () => {
         setInputValue('');
         setSelectedFile(null);
         setIsLoading(true);
+        setErrorBanner('');
 
         try {
             const formData = new FormData();
@@ -59,7 +110,7 @@ const ChatInterface = () => {
                 formData.append('session_id', sessionId);
             }
 
-            const response = await fetch('http://localhost:8000/chat', {
+            const response = await fetch(`${BACKEND_URL}/chat`, {
                 method: 'POST',
                 body: formData,
             });
@@ -85,6 +136,7 @@ const ChatInterface = () => {
             setMessages(prev => [...prev, agentMessage]);
         } catch (error) {
             console.error('Error:', error);
+            setErrorBanner('Ошибка сети или аналитического движка. Попробуйте снова.');
             const errorMessage = {
                 id: Date.now() + 1,
                 type: 'agent',
@@ -109,8 +161,9 @@ const ChatInterface = () => {
                     <div>
                         <h1>Forte Business Analytics</h1>
                         <div className="status-badge">
-                            <span className="status-indicator"></span>
-                            Online Agent
+                            <span className={`status-indicator ${health.status === 'healthy' ? 'healthy' : 'degraded'}`}></span>
+                            {health.status === 'healthy' ? 'Online Agent' : 'Degraded'}
+                            {health.latency ? ` · ~${health.latency} мс` : ''}
                         </div>
                     </div>
                     <button
@@ -123,6 +176,50 @@ const ChatInterface = () => {
                         Создать документ
                     </button>
                 </header>
+
+                {errorBanner && (
+                    <div className="banner warning">
+                        <ShieldAlert size={16} />
+                        {errorBanner}
+                    </div>
+                )}
+
+                <div className="prompt-chips">
+                    {suggestedPrompts.map((p) => (
+                        <button
+                            key={p}
+                            className="chip"
+                            onClick={() => setInputValue(p)}
+                            type="button"
+                            disabled={isLoading}
+                        >
+                            {p}
+                        </button>
+                    ))}
+                </div>
+
+                {kpi && (
+                    <div className="kpi-cards">
+                        <div className="kpi-card">
+                            <span>p50 BRD (мс)</span>
+                            <strong>{kpi.requirements_p50_ms || '—'}</strong>
+                        </div>
+                        <div className="kpi-card">
+                            <span>p50 Артефакты (мс)</span>
+                            <strong>{kpi.artifact_p50_ms || '—'}</strong>
+                        </div>
+                        <div className="kpi-card">
+                            <span>CSAT</span>
+                            <strong>{kpi.csat_avg ? `${kpi.csat_avg} (${kpi.csat_count})` : '—'}</strong>
+                        </div>
+                        {kpi.demo_mode && (
+                            <div className="kpi-card">
+                                <span>Режим</span>
+                                <strong>Demo</strong>
+                            </div>
+                        )}
+                    </div>
+                )}
 
                 <div className="messages-area">
                     {messages.map((msg) => (

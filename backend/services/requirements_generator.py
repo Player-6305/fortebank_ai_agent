@@ -1,4 +1,5 @@
 import os
+import time
 from openai import OpenAI
 from dotenv import load_dotenv
 from datetime import datetime
@@ -14,6 +15,23 @@ class RequirementsGenerator:
     
     def __init__(self):
         self.client = OpenAI()
+    
+    def _call_openai(self, *, messages, model="gpt-4o", temperature=0.3, response_format=None, timeout=45, max_retries=3):
+        """Thin wrapper to add retries/timeouts for OpenAI calls."""
+        last_error = None
+        for attempt in range(max_retries):
+            try:
+                return self.client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    response_format=response_format,
+                    timeout=timeout
+                )
+            except Exception as e:
+                last_error = e
+                time.sleep(1 + attempt)
+        raise RuntimeError(f"OpenAI call failed after {max_retries} attempts: {last_error}")
         
     def generate_business_requirements(self, conversation_history: List[Dict], context: Dict) -> Dict:
         """
@@ -67,7 +85,7 @@ class RequirementsGenerator:
         try:
             # Шаг 1: Базовые требования
             print("1️⃣ Generating Base Requirements...")
-            response = self.client.chat.completions.create(
+            response = self._call_openai(
                 model="gpt-4o",
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -134,14 +152,15 @@ class RequirementsGenerator:
 Помни: Не оставляй пробелов. Если не знаешь точно - моделируй стандартный банковский процесс."""
 
         try:
-            response = self.client.chat.completions.create(
+            response = self._call_openai(
                 model="gpt-4o",
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.5, # Немного повышаем температуру для креативности
-                response_format={"type": "json_object"}
+                response_format={"type": "json_object"},
+                timeout=40
             )
             
             import json
@@ -171,14 +190,15 @@ class RequirementsGenerator:
 Верни массив User Stories в формате JSON с полями: story, acceptance_criteria."""
 
         try:
-            response = self.client.chat.completions.create(
+            response = self._call_openai(
                 model="gpt-4o",
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.3,
-                response_format={"type": "json_object"}
+                response_format={"type": "json_object"},
+                timeout=40
             )
             
             import json
@@ -206,13 +226,14 @@ class RequirementsGenerator:
 Верни код Mermaid диаграммы."""
 
         try:
-            response = self.client.chat.completions.create(
+            response = self._call_openai(
                 model="gpt-4o",
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
-                temperature=0.3
+                temperature=0.3,
+                timeout=30
             )
             
             return response.choices[0].message.content.strip().replace('```mermaid', '').replace('```', '')

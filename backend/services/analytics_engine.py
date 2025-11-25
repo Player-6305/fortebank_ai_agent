@@ -1,4 +1,5 @@
 import os
+import time
 from openai import OpenAI
 from dotenv import load_dotenv
 
@@ -60,27 +61,34 @@ class AnalyticsEngine:
             
         messages.append({"role": "user", "content": query})        
         
-        try:
-            response = self.client.chat.completions.create(
-                model="gpt-4o-mini", 
-                messages=messages,
-                temperature=0.7,
-            )
-            content = response.choices[0].message.content
-            
-            # Extract code if present
-            code = None
-            if "```python" in content:
-                start = content.find("```python") + 9
-                end = content.find("```", start)
-                code = content[start:end].strip()
-                # Remove the code block from the text to avoid double display
-                content = content[:start-9] + content[end+3:]
-            
-            return {"text": content.strip(), "code": code}
-            
-        except Exception as e:
-            print(f"OpenAI API Error: {e}")
-            return {"text": "I apologize, but I am currently unable to access the advanced analytics engine.", "code": None}
+        last_error = None
+        for attempt in range(3):
+            try:
+                response = self.client.chat.completions.create(
+                    model="gpt-4o-mini", 
+                    messages=messages,
+                    temperature=0.7,
+                    timeout=20
+                )
+                content = response.choices[0].message.content
+                
+                # Extract code if present
+                code = None
+                if "```python" in content:
+                    start = content.find("```python") + 9
+                    end = content.find("```", start)
+                    code = content[start:end].strip()
+                    # Remove the code block from the text to avoid double display
+                    content = content[:start-9] + content[end+3:]
+                
+                return {"text": content.strip(), "code": code}
+            except Exception as e:
+                last_error = e
+                backoff = 1 + attempt
+                time.sleep(backoff)
+                continue
+        
+        print(f"OpenAI API Error after retries: {last_error}")
+        return {"text": "Извините, сейчас возникают задержки аналитического движка. Попробуйте повторить запрос чуть позже.", "code": None}
 
 analytics_engine = AnalyticsEngine()

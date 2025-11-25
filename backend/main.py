@@ -8,6 +8,9 @@ import pandas as pd
 import io
 from typing import Optional, List, Dict
 from datetime import datetime
+import time
+from statistics import mean
+import os
 import uuid
 
 app = FastAPI(title="Business Analytics Agent API")
@@ -25,6 +28,76 @@ from services.code_executor import code_executor
 
 # In-memory session storage (в продакшене использовать Redis или БД)
 sessions = {}
+DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() == "true"
+DEMO_CHAT_RESPONSE = (
+    "Понял задачу. Предлагаю фокусироваться на автоматизации проверки кредитных заявок.\n\n"
+    "- Цель: сократить SLA с 5 до 2 дней\n- KPI: NPS +10 пп, время обработки <= 48ч\n"
+    "- Интеграции: ABS, CRM, скоринг, eGov\n- Риски: качество данных, SLA внешних сервисов\n\n"
+    "Могу сгенерировать черновик требований и Use Cases — подтвердите детали?"
+)
+DEMO_REQUIREMENTS = {
+    "goal": "Автоматизация проверки кредитных заявок",
+    "description": "Цифровизация процесса скоринга для розничных клиентов с интеграцией внешних сервисов.",
+    "scope_in": ["Загрузка заявки", "Проверка документов", "Скоринг", "Уведомление клиента"],
+    "scope_out": ["Инкассация", "Колл-центр post-sales"],
+    "business_rules": [
+        "Скоринг выполняется < 30 секунд",
+        "Повторная заявка блокируется в течение 24 часов",
+        "Документы проверяются на актуальность не старше 30 дней",
+        "Логирование всех решений с причиной",
+        "Данные клиентов хранятся по требованиям НБК"
+    ],
+    "kpi": ["SLA заявки <= 48 часов", "Одобрение +12%", "Снижение ручных проверок -40%"],
+    "stakeholders": ["Head of Retail", "Риск-менеджер", "Операционный менеджер", "IT архитектор"],
+    "functional_requirements": ["Создать заявку", "Автопроверка KYC", "Вычисление скоринг-балла", "Уведомление о решении"],
+    "non_functional_requirements": ["Доступность 99.5%", "Время ответа API <= 500 мс", "Аудит действий"],
+    "risks": ["Недоступность внешних API", "Некорректные данные клиентов", "Перегрузка в пиковые часы"],
+    "integrations": ["ABS", "CRM", "eGov API", "Скоринговый сервис"],
+    "use_cases": [
+        {
+            "title": "Обработка заявки клиента",
+            "actor": "Клиент",
+            "preconditions": "Клиент авторизован в мобильном приложении",
+            "main_flow": [
+                "Клиент заполняет анкету и загружает документы",
+                "Система проверяет валидность и полноту данных",
+                "Скоринговый сервис рассчитывает балл",
+                "ABS получает результат и принимает решение",
+                "Клиент получает уведомление"
+            ],
+            "alternative_flows": ["Документы некорректны — запросить повторную загрузку"],
+            "postconditions": "Решение зафиксировано, лог создан",
+            "exceptions": ["Ошибка внешнего сервиса — перевести в ручную обработку"]
+        }
+    ],
+    "user_stories": [
+        {
+            "story": "Как риск-менеджер, я хочу видеть причину отказа, чтобы обосновывать решения регулятору.",
+            "acceptance_criteria": ["В карточке заявки есть поле 'Причина'", "Логи сохраняются 90 дней"]
+        }
+    ],
+    "diagram_code": "flowchart LR\n  Client -->|заполнение| CRM\n  CRM --> Scoring\n  Scoring --> ABS\n  ABS -->|решение| CRM\n  CRM -->|уведомление| Client",
+    "version": "demo",
+    "generated_at": datetime.now().isoformat()
+}
+metrics = {
+    "chat_calls": 0,
+    "chat_errors": 0,
+    "chat_latencies": [],
+    "requirements_success": 0,
+    "requirements_errors": 0,
+    "requirements_latencies": [],
+    "artifact_success": 0,
+    "artifact_errors": 0,
+    "artifact_latencies": [],
+    "csat_scores": [],  # rating 1-5
+}
+
+def _record_latency(bucket: List[float], value: float, max_len: int = 200):
+    """Keep a bounded list of latencies to avoid memory leaks."""
+    bucket.append(value)
+    if len(bucket) > max_len:
+        del bucket[:len(bucket)-max_len]
 
 class ChatResponse(BaseModel):
     response: str
@@ -60,6 +133,11 @@ class ConfluencePublishResponse(BaseModel):
     success: bool
     page_url: Optional[str] = None
     error: Optional[str] = None
+
+class CSATRequest(BaseModel):
+    rating: int  # 1-5
+    goal_met: Optional[bool] = None
+    comment: Optional[str] = None
 
 @app.get("/")
 async def root():
@@ -102,6 +180,7 @@ async def chat(
         "context": {}
     })
     
+    start_time = time.time()
     data_context = None
     if file:
         try:
@@ -133,13 +212,17 @@ async def chat(
         "timestamp": datetime.now().isoformat()
     })
 
-    analysis_result = analytics_engine.analyze(
-        query=message, 
-        data_context=data_context,
-        conversation_history=session["messages"]
-    )
-    text_response = analysis_result["text"]
-    code = analysis_result["code"]
+    if DEMO_MODE:
+        text_response = DEMO_CHAT_RESPONSE
+        code = None
+    else:
+        analysis_result = analytics_engine.analyze(
+            query=message, 
+            data_context=data_context,
+            conversation_history=session["messages"]
+        )
+        text_response = analysis_result["text"]
+        code = analysis_result["code"]
     
     # Сохраняем ответ ассистента
     session["messages"].append({
@@ -156,6 +239,10 @@ async def chat(
             image_base64 = code_executor.execute_plot_code(code)
         except Exception as e:
             text_response += f"\n\n[Ошибка генерации графика: {str(e)}]"
+
+    latency = time.time() - start_time
+    metrics["chat_calls"] += 1
+    _record_latency(metrics["chat_latencies"], latency)
 
     return ChatResponse(
         response=text_response,
@@ -176,9 +263,22 @@ async def generate_requirements(request: RequirementsRequest):
             error="Сессия не найдена. Пожалуйста, начните диалог сначала."
         )
     
+    success = False
     try:
         start_time = datetime.now()
         
+        if DEMO_MODE:
+            session["requirements"] = DEMO_REQUIREMENTS
+            session["requirements_document"] = requirements_generator.format_requirements_document(DEMO_REQUIREMENTS)
+            sessions[request.session_id] = session
+            success = True
+            requirements = DEMO_REQUIREMENTS
+            return RequirementsResponse(
+                success=True,
+                requirements=DEMO_REQUIREMENTS,
+                document=session["requirements_document"]
+            )
+
         # Генерируем требования
         requirements = requirements_generator.generate_business_requirements(
             conversation_history=session["messages"],
@@ -213,6 +313,14 @@ async def generate_requirements(request: RequirementsRequest):
             success=False,
             error=f"Ошибка генерации требований: {str(e)}"
         )
+    finally:
+        latency = (datetime.now() - start_time).total_seconds()
+        _record_latency(metrics["requirements_latencies"], latency)
+        if locals().get("requirements") and "error" not in locals()["requirements"]:
+            metrics["requirements_success"] += 1
+            success = True
+        if not success:
+            metrics["requirements_errors"] += 1
 
 @app.post("/generate-artifacts", response_model=ArtifactsResponse)
 async def generate_artifacts(request: ArtifactsRequest):
@@ -221,6 +329,19 @@ async def generate_artifacts(request: ArtifactsRequest):
     """
     
     try:
+        start_time = time.time()
+        if DEMO_MODE:
+            if request.artifact_type == "use_cases":
+                artifacts = DEMO_REQUIREMENTS.get("use_cases", [])
+                return ArtifactsResponse(success=True, artifacts=DEMO_REQUIREMENTS.get("use_cases", []))
+            if request.artifact_type == "user_stories":
+                artifacts = DEMO_REQUIREMENTS.get("user_stories", [])
+                return ArtifactsResponse(success=True, artifacts=DEMO_REQUIREMENTS.get("user_stories", []))
+            if request.artifact_type == "process_diagram":
+                diagram = DEMO_REQUIREMENTS.get("diagram_code", "")
+                return ArtifactsResponse(success=True, diagram=DEMO_REQUIREMENTS.get("diagram_code", ""))
+            return ArtifactsResponse(success=False, error=f"Неизвестный тип артефакта: {request.artifact_type}")
+
         if request.artifact_type == "use_cases":
             artifacts = requirements_generator.generate_use_cases(request.requirements)
             return ArtifactsResponse(success=True, artifacts=artifacts)
@@ -244,6 +365,13 @@ async def generate_artifacts(request: ArtifactsRequest):
             success=False,
             error=f"Ошибка генерации артефактов: {str(e)}"
         )
+    finally:
+        latency = time.time() - locals().get("start_time", time.time())
+        _record_latency(metrics["artifact_latencies"], latency)
+        if "artifacts" in locals() or "diagram" in locals():
+            metrics["artifact_success"] += 1
+        else:
+            metrics["artifact_errors"] += 1
 
 @app.post("/publish-to-confluence", response_model=ConfluencePublishResponse)
 async def publish_to_confluence(request: ConfluencePublishRequest):
@@ -252,6 +380,11 @@ async def publish_to_confluence(request: ConfluencePublishRequest):
     """
     
     try:
+        if DEMO_MODE:
+            return ConfluencePublishResponse(
+                success=True,
+                page_url="https://demo.confluence/BA/DEMO-BRD"
+            )
         result = confluence_integration.create_requirements_page(
             requirements_doc=request.document,
             project_name=request.project_name
@@ -290,6 +423,25 @@ async def get_session(session_id: str):
         "has_requirements": "requirements" in session
     }
 
+@app.post("/session/{session_id}/csat")
+async def submit_csat(session_id: str, feedback: CSATRequest):
+    """
+    Фиксирует обратную связь пользователя (CSAT/goal_met) для аналитики.
+    """
+    if feedback.rating < 1 or feedback.rating > 5:
+        return {"success": False, "error": "Оценка должна быть от 1 до 5"}
+    session = sessions.get(session_id)
+    if not session:
+        return {"success": False, "error": "Сессия не найдена"}
+    session.setdefault("feedback", []).append({
+        "rating": feedback.rating,
+        "goal_met": feedback.goal_met,
+        "comment": feedback.comment,
+        "timestamp": datetime.now().isoformat()
+    })
+    _record_latency(metrics["csat_scores"], feedback.rating, max_len=500)
+    return {"success": True}
+
 @app.get("/health")
 async def health_check():
     """
@@ -299,7 +451,10 @@ async def health_check():
         "status": "healthy",
         "timestamp": datetime.now().isoformat(),
         "active_sessions": len(sessions),
-        "confluence_enabled": confluence_integration.enabled
+        "confluence_enabled": confluence_integration.enabled,
+        "demo_mode": DEMO_MODE,
+        "avg_chat_latency_ms": round(mean(metrics["chat_latencies"])*1000, 1) if metrics["chat_latencies"] else None,
+        "avg_requirements_latency_ms": round(mean(metrics["requirements_latencies"])*1000, 1) if metrics["requirements_latencies"] else None
     }
 
 @app.get("/test-confluence")
@@ -337,3 +492,21 @@ async def get_confluence_spaces():
     """
     result = confluence_integration.get_spaces()
     return result
+
+@app.get("/metrics")
+async def get_metrics():
+    """Возвращает агрегированные метрики для контроля SLA/качества."""
+    return {
+        "chat_calls": metrics["chat_calls"],
+        "chat_errors": metrics["chat_errors"],
+        "chat_p50_ms": round(mean(metrics["chat_latencies"])*1000, 1) if metrics["chat_latencies"] else None,
+        "requirements_success": metrics["requirements_success"],
+        "requirements_errors": metrics["requirements_errors"],
+        "requirements_p50_ms": round(mean(metrics["requirements_latencies"])*1000, 1) if metrics["requirements_latencies"] else None,
+        "artifact_success": metrics["artifact_success"],
+        "artifact_errors": metrics["artifact_errors"],
+        "artifact_p50_ms": round(mean(metrics["artifact_latencies"])*1000, 1) if metrics["artifact_latencies"] else None,
+        "csat_avg": round(mean(metrics["csat_scores"]), 2) if metrics["csat_scores"] else None,
+        "csat_count": len(metrics["csat_scores"]),
+        "demo_mode": DEMO_MODE
+    }
